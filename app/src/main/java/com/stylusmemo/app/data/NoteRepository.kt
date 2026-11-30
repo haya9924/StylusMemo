@@ -102,11 +102,21 @@ class NoteRepository(private val context: Context) {
             return@withContext null
         }
         synchronized(this@NoteRepository) {
-            // Adopt the recorded root only while it is still unknown (settings have not emitted).
-            if (rootUri == null) rootUri = cached.rootUri.takeIf { it.isNotBlank() }
-            if (cached.rootUri != (rootUri ?: "")) return@withContext null
-            publishCachedSnapshot(cached)
+            val known = rootUri
+            when {
+                known == null -> {
+                    // Settings have not been read yet: adopt the root the snapshot was taken from.
+                    rootUri = cached.rootUri.takeIf { it.isNotBlank() }
+                    publishCachedSnapshot(cached)
+                }
+                cached.rootUri == known -> publishCachedSnapshot(cached)
+                // A different root has already been applied. Never adopt it implicitly: that would
+                // undo the caller's explicit switch and re-show the old root's list.
+                // The next scan/mutation rewrites the cache for the current root.
+                else -> runCatching { cacheFile.delete() }
+            }
         }
+        _library.value
     }
 
     /**
