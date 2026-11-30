@@ -24,12 +24,14 @@ class NoteThumbnailView @JvmOverloads constructor(
 
     private var note: Note? = null
     private var strokes: List<Stroke> = emptyList()
+    internal val displayedStrokeCount: Int get() = strokes.size
     private var pageIndex: Int = 0
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
     private val shadowPaint = Paint().apply { color = Color.argb(40, 0, 0, 0) }
     private var thumbnail: Bitmap? = null
 
     fun setNote(note: Note, strokes: List<Stroke>, pageIndex: Int) {
+        if (this.note == note && this.strokes === strokes && this.pageIndex == pageIndex) return
         this.note = note
         this.strokes = strokes
         this.pageIndex = pageIndex

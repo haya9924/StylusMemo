@@ -1,182 +1,216 @@
 package com.stylusmemo.app.ui.home
 
 import android.app.Application
+import android.util.Log
+import androidx.ink.strokes.Stroke
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.stylusmemo.app.StylusMemoApp
-import com.stylusmemo.app.data.NoteRepository
-import com.stylusmemo.app.data.SettingsRepository
 import com.stylusmemo.app.model.BackgroundSpec
 import com.stylusmemo.app.model.Note
-import androidx.ink.strokes.Stroke
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val noteRepo: NoteRepository = (app as StylusMemoApp).noteRepository
-    private val settingsRepo: SettingsRepository = (app as StylusMemoApp).settingsRepository
-
-    private val _notes = MutableStateFlow<List<Note>>(emptyList())
-    val notes: StateFlow<List<Note>> = _notes
+    private val memoApp = app as StylusMemoApp
+    private val noteRepo = memoApp.noteRepository
+    private val settingsRepo = memoApp.settingsRepository
 
     private val _thumbnails = MutableStateFlow<Map<String, List<Stroke>>>(emptyMap())
     val thumbnails: StateFlow<Map<String, List<Stroke>>> = _thumbnails
-
     private val _createdNoteId = MutableStateFlow<String?>(null)
     val createdNoteId: StateFlow<String?> = _createdNoteId
-
     private val _currentFolder = MutableStateFlow("")
     val currentFolder: StateFlow<String> = _currentFolder
-
-    /** Notes in the current folder (root = ""). */
     private val _visibleNotes = MutableStateFlow<List<Note>>(emptyList())
     val visibleNotes: StateFlow<List<Note>> = _visibleNotes
-
-    /** True while the note list is (re)loading; used to show a loading state instead of "no notes". */
     private val _loading = MutableStateFlow(true)
     val loading: StateFlow<Boolean> = _loading
-
-    /** Immediate sub-folder names under the current folder. */
     private val _folders = MutableStateFlow<List<String>>(emptyList())
     val folders: StateFlow<List<String>> = _folders
+    private val _moveTargets = MutableStateFlow<List<String>>(emptyList())
+    val moveTargets: StateFlow<List<String>> = _moveTargets
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error
 
     var defaultPageSizeMm: Pair<Float, Float> = 210f to 297f
         private set
     var defaultBackground: BackgroundSpec = BackgroundSpec.defaultGrid()
         private set
 
-    private var storedFolders: List<String> = emptyList()
+    private var notesById = emptyMap<String, Note>()
+    private var storedFolders = emptyList<String>()
+    private var scanVersion: Long? = null
+    private var previewJob: Job? = null
+    private val previewMutex = Mutex()
+    private var homeResumed = false
+    private var navigating = false
+    private var creating = false
 
     init {
+        viewModelScope.launch {
+            noteRepo.library.collect { snapshot ->
+                val next = snapshot?.notes.orEmpty().associateBy { it.id }
+                _thumbnails.value = if (scanVersion != snapshot?.scanVersion) emptyMap() else {
+                    _thumbnails.value.filterKeys { id -> next[id] != null && next[id] == notesById[id] }
+                }
+                scanVersion = snapshot?.scanVersion
+                if (snapshot == null) _currentFolder.value = ""
+                notesById = next
+                storedFolders = snapshot?.folders.orEmpty()
+                recomputeFolder()
+                _loading.value = snapshot == null
+                restartThumbnails()
+            }
+        }
         viewModelScope.launch {
             settingsRepo.settings.collect { s ->
                 defaultPageSizeMm = s.defaultPageWidthMm to s.defaultPageHeightMm
                 defaultBackground = s.defaultBackground
-                // Migration (copying notes to a newly chosen location) is handled by SettingsViewModel;
-                // here we only apply the current root and refresh.
-                noteRepo.setRootUri(s.saveLocationUri)
-                refresh()
+                if (noteRepo.setRootUri(s.saveLocationUri) || noteRepo.library.value == null) {
+                    try {
+                        noteRepo.refreshLibrary()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not read library", e)
+                        _loading.value = false
+                        _error.value = "メモ一覧を読み込めませんでした。保存先を確認してください"
+                    }
+                }
             }
         }
     }
 
-    fun refresh() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val list = noteRepo.listNotes()
-            _notes.value = list
-            storedFolders = runCatching { noteRepo.listFolders() }.getOrDefault(emptyList())
-            recomputeFolder()
-            _loading.value = false
-            loadThumbnails(_visibleNotes.value)
-        }
+    fun setHomeResumed(resumed: Boolean) {
+        homeResumed = resumed
+        if (resumed) navigating = false
+        restartThumbnails()
     }
 
-    /**
-     * Loads page-0 previews for the given notes in the background with bounded parallelism,
-     * streaming each result into [thumbnails] so the grid fills in progressively.
-     */
-    private fun loadThumbnails(notes: List<Note>) {
-        val pending = notes.filter { !_thumbnails.value.containsKey(it.id) }
-        if (pending.isEmpty()) return
-        val semaphore = Semaphore(4)
-        viewModelScope.launch(Dispatchers.IO) {
-            pending.map { n ->
-                async(Dispatchers.IO) {
-                    semaphore.withPermit {
-                        val strokes = runCatching { noteRepo.loadStrokes(n.id, 0) }
-                            .getOrDefault(emptyList())
-                        withContext(Dispatchers.Main) {
-                            _thumbnails.value = _thumbnails.value + (n.id to strokes)
-                        }
+    fun pausePreviewsForNavigation() {
+        navigating = true
+        restartThumbnails()
+    }
+
+    private fun restartThumbnails() {
+        previewJob?.cancel()
+        if (!homeResumed || navigating || creating) return
+        val folder = _currentFolder.value
+        val version = scanVersion
+        val pending = _visibleNotes.value.filter { it.id !in _thumbnails.value }
+        previewJob = viewModelScope.launch {
+            // Cancellation may not interrupt a provider read. Only one batch may own the loader.
+            previewMutex.withLock {
+                for (note in pending) {
+                    val strokes = try {
+                        noteRepo.loadStrokes(note.id, 0)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not load preview for ${note.id}", e)
+                        continue
+                    }
+                    ensureActive()
+                    val latest = noteRepo.library.value
+                    if (homeResumed && !navigating && !creating && _currentFolder.value == folder &&
+                        latest?.scanVersion == version && latest?.notes?.contains(note) == true
+                    ) {
+                        _thumbnails.value = _thumbnails.value + (note.id to strokes)
                     }
                 }
-            }.awaitAll()
+            }
         }
     }
 
     private fun recomputeFolder() {
         val folder = _currentFolder.value
-        _visibleNotes.value = _notes.value
-            .filter { it.folder == folder }
+        _visibleNotes.value = notesById.values.filter { it.folder == folder }
             .sortedByDescending { it.updatedAt }
-        val prefix = if (folder.isEmpty()) "" else "$folder/"
-        val fromNotes = _notes.value.mapNotNull { n ->
-            when {
-                n.folder == folder -> null
-                folder.isEmpty() && n.folder.isNotEmpty() -> n.folder.substringBefore('/')
-                n.folder.startsWith(prefix) -> {
-                    val rest = n.folder.removePrefix(prefix)
-                    rest.substringBefore('/').takeIf { it.isNotEmpty() }
+        val allFolders = (storedFolders + notesById.values.map { it.folder }).toSet()
+        val paths = buildSet {
+            for (path in allFolders) {
+                var parent = path
+                while (parent.isNotEmpty()) {
+                    add(parent)
+                    parent = parent.substringBeforeLast('/', "")
                 }
-                else -> null
             }
         }
-        val fromIndex = storedFolders.mapNotNull { f ->
-            when {
-                f == folder -> null
-                folder.isEmpty() && f.isNotEmpty() -> f.substringBefore('/')
-                f.startsWith(prefix) -> f.removePrefix(prefix).substringBefore('/').takeIf { it.isNotEmpty() }
-                else -> null
-            }
-        }
-        _folders.value = (fromNotes + fromIndex).distinct().sorted()
+        _moveTargets.value = paths.sorted()
+        val prefix = if (folder.isEmpty()) "" else "$folder/"
+        _folders.value = paths.mapNotNull { path ->
+            path.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)
+                ?.takeIf { it.isNotEmpty() && '/' !in it }
+        }.sorted()
     }
 
-    /** Creates a (possibly empty) folder under the current folder. */
     fun createFolder(name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
         val path = if (_currentFolder.value.isEmpty()) trimmed else "${_currentFolder.value}/$trimmed"
-        viewModelScope.launch(Dispatchers.IO) {
-            noteRepo.createFolder(path)
-            refresh()
-        }
+        mutate("フォルダを作成できませんでした") { noteRepo.createFolder(path) }
     }
 
     fun setFolder(folder: String) {
         _currentFolder.value = folder
         recomputeFolder()
-        loadThumbnails(_visibleNotes.value)
+        restartThumbnails()
     }
 
     fun moveNote(noteId: String, folder: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        mutate("メモを移動できませんでした。保存先と権限を確認してください") {
             noteRepo.setNoteFolder(noteId, folder)
-            refresh()
         }
     }
 
     fun createNote(title: String, widthMm: Float, heightMm: Float, background: BackgroundSpec) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val note = noteRepo.createNote(title, widthMm, heightMm, background, _currentFolder.value)
-            refresh()
-            _createdNoteId.value = note.id
+        if (creating) return
+        val folder = _currentFolder.value
+        creating = true
+        restartThumbnails()
+        mutate("メモを作成できませんでした") {
+            try {
+                val note = noteRepo.createNote(title, widthMm, heightMm, background, folder)
+                navigating = true
+                _createdNoteId.value = note.id
+            } finally {
+                creating = false
+                restartThumbnails()
+            }
         }
     }
 
     fun renameNote(id: String, title: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            noteRepo.renameNote(id, title)
-            refresh()
-        }
+        mutate("メモの名前を変更できませんでした") { noteRepo.renameNote(id, title) }
     }
 
     fun deleteNote(id: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            noteRepo.deleteNote(id)
-            refresh()
+        mutate("メモを削除できませんでした") { noteRepo.deleteNote(id) }
+    }
+
+    private fun mutate(message: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, message, e)
+                _error.value = message
+            }
         }
     }
 
-    fun consumeCreatedNoteId() {
-        _createdNoteId.value = null
-    }
+    fun consumeCreatedNoteId() { _createdNoteId.value = null }
+    fun clearError(message: String) { _error.compareAndSet(message, null) }
+
+    private companion object { const val TAG = "HomeViewModel" }
 }

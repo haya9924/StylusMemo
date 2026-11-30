@@ -126,6 +126,10 @@ class EditorView @JvmOverloads constructor(
 
     private val inProgressView = InProgressStrokesView(context)
     private var activeStrokeId: InProgressStrokeId? = null
+    private data class InkTarget(val pageId: String, val screenToPage: Matrix)
+    private var activeInkTarget: InkTarget? = null
+    private val finishedInkAwaitingHandoff = mutableMapOf<InProgressStrokeId, InkTarget?>()
+    internal val hasPendingInk: Boolean get() = finishedInkAwaitingHandoff.isNotEmpty()
     private var activePointerId: Int = -1
     private var stylusPrimaryPressed = false
     private var stylusSecondaryPressed = false
@@ -445,26 +449,21 @@ class EditorView @JvmOverloads constructor(
         isFocusableInTouchMode = true
         inProgressView.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         addView(inProgressView)
+        // Ink otherwise creates its authoring workflow, render helper and surface on first DOWN.
+        // Initialize with the editor view, before the loading overlay allows input.
+        inProgressView.eagerInit()
         inProgressView.addFinishedStrokesListener(object : InProgressStrokesFinishedListener {
             override fun onStrokesFinished(finished: Map<InProgressStrokeId, Stroke>) {
                 val ids = finished.keys
-                if (tool == EditorTool.SCRIBBLE_ERASE) {
-                    if (removedStrokesThisGesture.isNotEmpty()) {
-                        pushUndo(RemoveStrokesOp(pageIndex, removedStrokesThisGesture.toList()))
-                        removedStrokesThisGesture.clear()
-                        notifyDocChanged()
-                    }
-                } else {
-                    var needFull = false
-                    for ((_, stroke) in finished) {
-                        // commitStroke converts to page-mm; append must use the converted stroke
-                        // (the finished stroke is still in screen-pixel space).
-                        val mmStroke = commitStroke(stroke)
-                        if (!appendStrokeToBitmap(mmStroke)) needFull = true
-                    }
-                    if (needFull) renderContent() else invalidate()
+                for ((id, stroke) in finished) {
+                    val target = finishedInkAwaitingHandoff.remove(id) ?: continue
+                    val page = note?.pages?.indexOfFirst { it.id == target.pageId } ?: -1
+                    if (page < 0) continue
+                    val mmStroke = commitStroke(stroke, page, target.screenToPage)
+                    if (!appendStrokeToBitmap(mmStroke, page)) renderPageContent(page)
                 }
                 inProgressView.removeFinishedStrokes(ids)
+                invalidate()
             }
         })
     }
@@ -1345,10 +1344,10 @@ class EditorView @JvmOverloads constructor(
         grabOffsetY = 0f
     }
 
-    private fun commitStroke(screenStroke: Stroke): Stroke {
+    private fun captureInkTarget(): InkTarget? {
+        val target = note?.pages?.getOrNull(drawPageIndex) ?: return null
         val invZoom = 1f / zoomPxPerMm
-        val targetPage = drawPageIndex.coerceIn(0, (note?.pages?.size ?: 1) - 1)
-        val (ox, oy) = pageOffsetMm(targetPage)
+        val (ox, oy) = pageOffsetMm(drawPageIndex)
         val screenToPage = Matrix().apply {
             setValues(floatArrayOf(
                 invZoom, 0f, -panX * invZoom - ox,
@@ -1356,6 +1355,10 @@ class EditorView @JvmOverloads constructor(
                 0f, 0f, 1f,
             ))
         }
+        return InkTarget(target.id, screenToPage)
+    }
+
+    private fun commitStroke(screenStroke: Stroke, targetPage: Int, screenToPage: Matrix): Stroke {
         val mmStroke = InkUtil.transformStrokeToMm(screenStroke, screenToPage)
         val list = strokes.getOrNull(targetPage)
             ?: mutableListOf<Stroke>().also { strokes.add(it) }
@@ -1647,7 +1650,14 @@ class EditorView @JvmOverloads constructor(
                     if (tool == EditorTool.SCRIBBLE_ERASE) {
                         applyDeferredErase(scribbleEraseWidthMm / 2f)
                         eraseSegments.clear()
+                        if (removedStrokesThisGesture.isNotEmpty()) {
+                            pushUndo(RemoveStrokesOp(drawPageIndex, removedStrokesThisGesture.toList()))
+                            removedStrokesThisGesture.clear()
+                            notifyDocChanged()
+                        }
                     }
+                    finishedInkAwaitingHandoff[strokeId] = activeInkTarget
+                    activeInkTarget = null
                     inProgressView.finishStroke(event, activePointerId, strokeId)
                     activeStrokeId = null
                     activePointerId = -1
@@ -1837,6 +1847,7 @@ class EditorView @JvmOverloads constructor(
         } else {
             InkUtil.penBrush(penColorArgb, penSizeMm * zoomPxPerMm)
         }
+        activeInkTarget = captureInkTarget()
         requestUnbufferedDispatch(event)
         activeStrokeId = inProgressView.startStroke(event, activePointerId, brush)
     }
@@ -2006,6 +2017,7 @@ class EditorView @JvmOverloads constructor(
         scribbleEraseLastY = toMmY(event, pointerIndex)
         clearSelection()
         val brush = InkUtil.penBrush(scribbleEraseColor, scribbleEraseWidthMm * zoomPxPerMm)
+        activeInkTarget = null
         requestUnbufferedDispatch(event)
         activeStrokeId = inProgressView.startStroke(event, activePointerId, brush)
     }
@@ -2858,8 +2870,8 @@ class EditorView @JvmOverloads constructor(
 
     /** Cheaply draws one committed stroke onto the existing page bitmap (no full re-render).
      *  Returns false when there was no bitmap to draw into (caller should do a full render). */
-    private fun appendStrokeToBitmap(stroke: Stroke): Boolean {
-        val page = note?.pages?.getOrNull(drawPageIndex) ?: return false
+    private fun appendStrokeToBitmap(stroke: Stroke, index: Int): Boolean {
+        val page = note?.pages?.getOrNull(index) ?: return false
         val bmp = pageContentBitmaps[page.id] ?: return false
         val inputs = stroke.inputs
         if (inputs.size < 1) return true

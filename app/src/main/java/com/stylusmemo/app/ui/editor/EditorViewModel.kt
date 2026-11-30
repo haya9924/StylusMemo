@@ -133,6 +133,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     val exportPreviews: StateFlow<Map<Int, Bitmap>> = _exportPreviews
     private val snipDecodeMutex = Mutex()
     private var noteGeneration = 0L
+    private var lastQueuedSnapshot: EditorSnapshot? = null
     private var openJob: Job? = null
     private var pdfImportJob: Job? = null
     private val storageScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -264,37 +265,36 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val previousWrite = lastWrite
         openJob = viewModelScope.launch {
             previousWrite?.join()
-            val snapshot = withContext(Dispatchers.IO) {
-                val note = noteRepo.loadNoteOrNull(id)
-                if (note == null) null else {
-                    val count = note.pages.size
-                    val center = note.lastPageIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
-                    val window = assetWindow(center, count)
-                    val loaded = Array(count) { emptyList<androidx.ink.strokes.Stroke>() }
-                    // One batched call: a single directory resolution instead of one per page.
-                    noteRepo.loadStrokesForPages(id, window).forEach { (i, strokes) ->
-                        if (i in window) loaded[i] = strokes
-                    }
-                    EditorSnapshot(note, loaded.toList(), window.toSet())
-                }
+            val snapshot = try {
+                readOpeningSnapshot(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("EditorViewModel", "Could not load note $id", e)
+                null
             }
             if (generation != noteGeneration) return@launch
             if (snapshot == null) {
-                // Do not open a blank placeholder: a later autosave would overwrite the real note.
                 _loading.value = false
                 _snipError.value = "メモを読み込めませんでした。保存先の権限を確認して再試行してください"
                 return@launch
             }
             pendingSnapshot = snapshot
+            lastQueuedSnapshot = snapshot
             _note.value = snapshot.note
             _selectedSnipId.value = snapshot.note.snips.firstOrNull()?.id
             applyPending()
-            val center = snapshot.note.lastPageIndex
-                .coerceIn(0, (snapshot.note.pages.size - 1).coerceAtLeast(0))
-            viewModelScope.launch(Dispatchers.IO) {
-                preloadAssetsForPages(snapshot.note, assetWindow(center, snapshot.note.pages.size))
-            }
         }
+    }
+
+    private suspend fun readOpeningSnapshot(id: String): EditorSnapshot? = withContext(Dispatchers.IO) {
+        val note = noteRepo.loadNoteOrNull(id) ?: return@withContext null
+        val count = note.pages.size
+        val center = note.lastPageIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
+        val loaded = Array(count) { emptyList<androidx.ink.strokes.Stroke>() }
+        // Only the last-used page gates input; the rest stay lazy and are preserved by save.
+        if (count > 0) loaded[center] = noteRepo.loadStrokes(id, center)
+        EditorSnapshot(note, loaded.toList(), if (count > 0) setOf(center) else emptySet())
     }
 
     fun bindView(view: EditorView) {
@@ -356,6 +356,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _currentPageData.value = controller.currentPageData()
         _currentPageIndex.value = controller.currentPageIndex()
         _loading.value = false
+        // Nearby pages in continuous mode should be writable soon, but must not hold up
+        // the first frame or the active page. Use the same single-flight path as on demand.
+        assetWindow(controller.currentPageIndex(), snap.note.pages.size)
+            .filterNot { controller.isPageLoaded(it) }
+            .forEach(::loadPageStrokes)
     }
 
     private suspend fun preloadAssetsForPages(note: Note, pageIndices: Collection<Int>) {
@@ -388,18 +393,34 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { preloadAssetsForPages(note, window) }
     }
 
-    /** Loads the strokes of a page the editor opened before they were eagerly loaded. */
+    private val pendingPageLoads = mutableSetOf<Pair<Long, String>>()
+
+    /** Loads each unloaded page at most once per open, even on repeated taps or scrolls. */
     private fun loadPageStrokes(page: Int) {
         val id = _noteId.value ?: return
+        val pageId = controller.currentNote()?.takeIf { it.id == id }?.pages?.getOrNull(page)?.id ?: return
         val generation = noteGeneration
         if (page == controller.currentPageIndex()) _pageLoading.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            val strokes = noteRepo.loadStrokes(id, page)
-            withContext(Dispatchers.Main) {
-                if (generation == noteGeneration && _noteId.value == id && !_loading.value) {
+        val key = generation to pageId
+        if (!pendingPageLoads.add(key)) return
+        viewModelScope.launch {
+            try {
+                val strokes = noteRepo.loadStrokes(id, page)
+                if (generation == noteGeneration && !_loading.value &&
+                    controller.currentNote()?.pages?.getOrNull(page)?.id == pageId &&
+                    !controller.isPageLoaded(page)
+                ) {
                     controller.loadStrokesForPage(page, strokes)
                 }
-                if (generation == noteGeneration && _noteId.value == id) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == noteGeneration && page == controller.currentPageIndex()) {
+                    _snipError.value = "ページを読み込めませんでした。もう一度お試しください"
+                }
+            } finally {
+                pendingPageLoads.remove(key)
+                if (generation == noteGeneration && !_loading.value) {
                     _pageLoading.value = !controller.isPageLoaded(controller.currentPageIndex())
                 }
             }
@@ -597,20 +618,36 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             if (missing.isNotEmpty()) {
                 // One batched read, then a single main-thread hop applying every page: previously
                 // each page re-resolved the directory and bounced to the main thread separately.
-                val loaded = withContext(Dispatchers.IO) {
+                val loaded = try {
                     noteRepo.loadStrokesForPages(id, missing)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (generation == noteGeneration) {
+                        _pageLoading.value = false
+                        _snipError.value = "ページを読み込めないため、ページ構成を変更できませんでした"
+                    }
+                    return@launch
                 }
                 withContext(Dispatchers.Main) {
                     if (generation == noteGeneration && _noteId.value == id) {
                         // applyLoadedStrokes invalidates per page, and the calls land in one frame
                         // so Android coalesces them into a single traversal.
                         for (i in missing) {
-                            controller.loadStrokesForPage(i, loaded[i] ?: emptyList())
+                            if (!controller.isPageLoaded(i) &&
+                                controller.currentNote()?.pages?.getOrNull(i)?.id == snapshot.note.pages[i].id
+                            ) {
+                                controller.loadStrokesForPage(i, loaded.getValue(i))
+                            }
                         }
                     }
                 }
             }
             if (generation != noteGeneration || _noteId.value != id) return@launch
+            if (!controller.areAllPagesLoaded()) {
+                _pageLoading.value = false
+                return@launch
+            }
             action()
             syncPageState()
             _pageLoading.value = false
@@ -924,7 +961,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun loadExportPreviews(pageIndices: List<Int>, maxDimPx: Int = 320) {
         viewModelScope.launch(Dispatchers.IO) {
-            val snap = controller.buildSnapshot()?.let { ensureAllLoaded(it) } ?: return@launch
+            val snap = readExportSnapshot() ?: return@launch
             val loaded = pageIndices.mapNotNull { index ->
                 val page = snap.note.pages.getOrNull(index) ?: return@mapNotNull null
                 val bitmap = runCatching {
@@ -970,9 +1007,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 Toast.makeText(app, "プラグインが見つかりません", Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            val snap = withContext(Dispatchers.IO) {
-                controller.buildSnapshot()?.let { ensureAllLoaded(it) }
-            } ?: return@launch
+            val snap = readExportSnapshot() ?: return@launch
             val note = snap.note
             val exportsDir = File(app.getExternalFilesDir(null), "exports").apply { mkdirs() }
             val settings = settingsRepo.settings.first()
@@ -1011,9 +1046,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun export(uri: Uri, block: suspend (EditorSnapshot, suspend (String) -> Bitmap?) -> Boolean) {
         viewModelScope.launch {
-            val snap = withContext(Dispatchers.IO) {
-                controller.buildSnapshot()?.let { ensureAllLoaded(it) }
-            } ?: return@launch
+            val snap = readExportSnapshot() ?: return@launch
             val ok = withContext(Dispatchers.IO) {
                 try {
                     block(snap) { name -> loadExportAsset(name) }
@@ -1031,6 +1064,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         assetCache.get("$id:$name")?.let { return it }
         val bytes = noteRepo.readAsset(id, name) ?: return null
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { assetCache.put("$id:$name", it) }
+    }
+
+    private suspend fun readExportSnapshot(): EditorSnapshot? {
+        val snapshot = withContext(Dispatchers.Main) { controller.buildSnapshot() } ?: return null
+        return try {
+            ensureAllLoaded(snapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _snipError.value = "ページを読み込めないため、書き出しできませんでした"
+            null
+        }
     }
 
     /** Fills in any page strokes that were not loaded eagerly, for full-note export. */
@@ -1068,7 +1113,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val note = _note.value
         if (note == null || note.title == NoteRepository.UNREADABLE_TITLE) return
         val snap = controller.buildSnapshot()?.takeIf { it.note.id == id } ?: return
-        if (snap.note.title == NoteRepository.UNREADABLE_TITLE) return
+        if (snap.note.title == NoteRepository.UNREADABLE_TITLE || snap == lastQueuedSnapshot) return
+        lastQueuedSnapshot = snap
         val previous = lastWrite
         lastWrite = storageScope.launch {
             previous?.join()
@@ -1076,13 +1122,33 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 val unloaded = snap.loadedPages?.let { loaded ->
                     snap.note.pages.indices.filterTo(mutableSetOf()) { it !in loaded }
                 } ?: emptySet()
-                noteRepo.saveNote(snap.note, snap.strokes, unloaded)
+                noteRepo.saveNote(snap.note, snap.strokes, unloaded, requireExisting = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (_noteId.value == id) _snipError.value = "保存に失敗しました。再試行してください"
+                withContext(Dispatchers.Main) {
+                    if (lastQueuedSnapshot === snap) lastQueuedSnapshot = null
+                    if (_noteId.value == id) _snipError.value = "保存に失敗しました。再試行してください"
+                }
             }
         }
+    }
+
+    suspend fun prepareToLeave(): Boolean {
+        // Pen-up and Ink's finished-stroke callback run on different frames. Keep the view
+        // attached until that handoff so an immediate Back cannot skip the last stroke.
+        val ready = kotlinx.coroutines.withTimeoutOrNull(1_000L) {
+                while (noteView?.hasPendingInk == true) delay(16)
+            true
+        } ?: false
+        if (!ready) {
+            _snipError.value = "描画の処理中です。もう一度お試しください"
+            return false
+        }
+        flushSave()
+        val queued = lastQueuedSnapshot
+        lastWrite?.join()
+        return queued == null || lastQueuedSnapshot != null
     }
 
     fun flushSave() {

@@ -120,7 +120,9 @@ class NoteRepositoryIncrementalSaveTest {
         page(0).writeBytes(byteArrayOf(1))
         assertTrue(page(2).delete())
         repository = NoteRepository(context)
-        assertTrue(repository.loadAllStrokes(note.id, 3).all { it.isEmpty() })
+        // A corrupt page must not be presented to the editor as loaded blank ink.
+        assertTrue(runCatching { repository.loadStrokes(note.id, 0) }.isFailure)
+        assertTrue(repository.loadStrokes(note.id, 2).isEmpty())
         repository.saveNote(note, empty)
         (0..2).forEach { assertPage(it, emptyList()) }
     }

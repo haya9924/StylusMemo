@@ -103,6 +103,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -212,8 +213,15 @@ fun EditorScreen(
     }
 
     LaunchedEffect(noteId) { viewModel.openNote(noteId) }
+    var leaving by remember { mutableStateOf(false) }
+    LaunchedEffect(leaving) {
+        if (leaving) {
+            if (viewModel.prepareToLeave()) onBack()
+            else leaving = false
+        }
+    }
     BackHandler {
-        if (!viewModel.snipBusy.value) onBack()
+        if (!viewModel.snipBusy.value) leaving = true
     }
 
     Scaffold(
@@ -224,8 +232,8 @@ fun EditorScreen(
                 pageCount = viewModel.pageCount(),
                 canUndo = canUndo,
                 canRedo = canRedo,
-                backEnabled = !snipBusy,
-                onBack = { if (!viewModel.snipBusy.value) onBack() },
+                backEnabled = !snipBusy && !leaving,
+                onBack = { if (!viewModel.snipBusy.value) leaving = true },
                 onPrevPage = { viewModel.switchPage(currentPageIndex - 1) },
                 onNextPage = { viewModel.switchPage(currentPageIndex + 1) },
                 onAddPage = { viewModel.addPage() },
@@ -398,6 +406,15 @@ fun EditorScreen(
                     CircularProgressIndicator(Modifier.size(40.dp), strokeWidth = 3.dp)
                 }
             }
+            }
+            if (leaving) {
+                Box(Modifier.fillMaxSize().zIndex(20f).pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                        }
+                    }
+                })
             }
             if (!loading && (note?.id == noteId || snipError != null)) {
                 SnipShelf(

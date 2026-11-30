@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -38,10 +41,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -81,6 +87,24 @@ fun HomeScreen(
     val thumbnails by viewModel.thumbnails.collectAsState()
     val createdId by viewModel.createdNoteId.collectAsState()
     val loading by viewModel.loading.collectAsState()
+    val moveTargets by viewModel.moveTargets.collectAsState()
+    val error by viewModel.error.collectAsState()
+    val snackbar = remember { SnackbarHostState() }
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.setHomeResumed(true)
+        onPauseOrDispose { viewModel.setHomeResumed(false) }
+    }
+    LaunchedEffect(error) {
+        error?.let {
+            snackbar.showSnackbar(it)
+            viewModel.clearError(it)
+        }
+    }
+    fun openNote(id: String) {
+        viewModel.pausePreviewsForNavigation()
+        onOpenNote(id)
+    }
     var showNewDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var fabExpanded by remember { mutableStateOf(false) }
@@ -88,11 +112,12 @@ fun HomeScreen(
     LaunchedEffect(createdId) {
         createdId?.let {
             viewModel.consumeCreatedNoteId()
-            onOpenNote(it)
+            openNote(it)
         }
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(if (currentFolder.isEmpty()) "StylusMemo" else currentFolder) },
@@ -106,7 +131,10 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = onOpenSettings) {
+                    IconButton(onClick = {
+                        viewModel.pausePreviewsForNavigation()
+                        onOpenSettings()
+                    }) {
                         Icon(Icons.Default.Settings, contentDescription = "設定")
                     }
                 },
@@ -186,9 +214,9 @@ fun HomeScreen(
                     NoteCard(
                         note = note,
                         strokes = thumbnails[note.id] ?: emptyList(),
-                        folders = folders,
+                        folders = moveTargets,
                         currentFolder = currentFolder,
-                        onClick = { onOpenNote(note.id) },
+                        onClick = { openNote(note.id) },
                         onRename = { viewModel.renameNote(note.id, it) },
                         onDelete = { viewModel.deleteNote(note.id) },
                         onMove = { viewModel.moveNote(note.id, it) },
@@ -297,7 +325,10 @@ private fun NoteCard(
                 val ctx = LocalContext.current
                 AndroidView(
                     factory = { ctx -> NoteThumbnailView(ctx) },
-                    update = { v -> v.setNote(note, strokes, 0) },
+                    update = { v ->
+                        v.tag = note.id
+                        v.setNote(note, strokes, 0)
+                    },
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -367,15 +398,15 @@ private fun NoteCard(
             onDismissRequest = { moveOpen = false },
             title = { Text("フォルダへ移動") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (folders.isNotEmpty()) {
-                        folders.forEach { f ->
-                            val target = if (currentFolder.isEmpty()) f else "$currentFolder/$f"
-                            OutlinedButton(
-                                onClick = { moveOpen = false; onMove(target) },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text(f.substringAfterLast('/')) }
-                        }
+                Column(
+                    modifier = Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    folders.filter { it != currentFolder }.forEach { target ->
+                        OutlinedButton(
+                            onClick = { moveOpen = false; onMove(target) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(target) }
                     }
                     OutlinedButton(
                         onClick = { moveOpen = false; onMove("") },

@@ -8,15 +8,19 @@ import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import androidx.ink.strokes.Stroke
 import com.stylusmemo.app.model.Note
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -45,7 +49,23 @@ class NoteRepository(private val context: Context) {
         encodeDefaults = true
     }
 
-    private var rootUri: String? = null
+    @Volatile private var rootUri: String? = null
+
+    data class LibrarySnapshot(val notes: List<Note>, val folders: List<String>, val scanVersion: Long)
+
+    private val _library = MutableStateFlow<LibrarySnapshot?>(null)
+    val library: StateFlow<LibrarySnapshot?> = _library
+    private var scanVersion = 0L
+
+    // Called under the storage lock, after the mutation succeeds.
+    private fun publishNote(id: String, note: Note?, folders: List<String>? = null) {
+        val current = _library.value ?: return
+        _library.value = current.copy(
+            notes = (current.notes.filterNot { it.id == id } + listOfNotNull(note))
+                .sortedByDescending { it.updatedAt },
+            folders = folders ?: current.folders,
+        )
+    }
     private val mutex = Mutex()
     private val childDocuments = ChildDocuments()
     private val noteDirectories = object : LinkedHashMap<String, ResolvedDirectory>(16, 0.75f, true) {
@@ -223,15 +243,17 @@ class NoteRepository(private val context: Context) {
     private fun strokeKey(noteId: String, pageIndex: Int) = "$noteId:$pageIndex"
 
     /** [uri] of "" or null selects the default app-private location. */
-    fun setRootUri(uri: String?) {
+    suspend fun setRootUri(uri: String?): Boolean = withStorageLock {
         val next = uri?.takeIf { it.isNotBlank() }
-        if (next == rootUri) return
+        if (next == rootUri) return@withStorageLock false
         rootUri = next
-        persistedStrokes = ConcurrentHashMap()
+        persistedStrokes.clear()
         noteCache.clear()
         strokeCache.clear()
         clearPathIndex()
         invalidateDirectories()
+        _library.value = null
+        true
     }
 
     fun currentRootLabel(): String = rootUri ?: "アプリ専用領域 (デフォルト)"
@@ -252,19 +274,20 @@ class NoteRepository(private val context: Context) {
         return File(base, "notes").apply { mkdirs() }
     }
 
-    private fun notesDir(): DocumentFile = notesDirFor(rootUri)
+    private fun notesDir(): DocumentFile = notesDirFor(rootUri, allowFallback = false)
 
-    private fun accessibleRootFor(uri: String?): DocumentFile {
+    private fun accessibleRootFor(uri: String?, allowFallback: Boolean = true): DocumentFile {
         val dir = rootDirFor(uri)
         if (!uri.isNullOrBlank() && (!dir.canRead() || !dir.isDirectory)) {
+            if (!allowFallback) throw IOException("Configured SAF root $uri is unavailable")
             Log.w(TAG, "SAF root $uri unreachable; falling back to default dir")
             return DocumentFile.fromFile(defaultDir())
         }
         return dir
     }
 
-    private fun notesDirFor(uri: String?): DocumentFile {
-        val dir = accessibleRootFor(uri)
+    private fun notesDirFor(uri: String?, allowFallback: Boolean = true): DocumentFile {
+        val dir = accessibleRootFor(uri, allowFallback)
         var notes = childDocuments.children(dir)["notes"]
         if (notes == null || !notes.isDirectory) {
             notes = createDirectory(dir, "notes")
@@ -430,21 +453,25 @@ class NoteRepository(private val context: Context) {
 
     // ------------------------------------------------------------------ list / create
 
-    suspend fun listNotes(): List<Note> = withContext(Dispatchers.IO) {
+    suspend fun listNotes(): List<Note> = refreshLibrary().notes
+
+    suspend fun refreshLibrary(): LibrarySnapshot = withContext(Dispatchers.IO) {
         withStorageLock {
             invalidateDirectories()
-            strokeCache.clear()
             val notes = notesDir()
-            val out = mutableListOf<Note>()
+            if (!notes.canRead() || !notes.isDirectory) throw IOException("Unreadable library ${notes.uri}")
+            val out = linkedMapOf<String, Note>()
             val index = mutableMapOf<String, String>()
-            if (notes.canRead() && notes.isDirectory) {
-                scanNotes(notes, "", 0, out, index)
-            }
+            scanNotes(notes, "", 0, out, index)
+            val folders = readFolders(notes)
             clearPathIndex()
             pathIndex.putAll(index); pathIndexDirty = true
-            (out + noteCache.values)
-                .distinctBy { it.id }
-                .sortedByDescending { it.updatedAt }
+            noteCache.clear()
+            out.forEach { (id, note) -> noteCache[id] = note }
+            strokeCache.clear()
+            persistedStrokes.clear()
+            LibrarySnapshot(out.values.sortedByDescending { it.updatedAt }, folders, ++scanVersion)
+                .also { _library.value = it }
         }
     }
 
@@ -452,7 +479,7 @@ class NoteRepository(private val context: Context) {
         dir: DocumentFile,
         prefix: String,
         depth: Int,
-        out: MutableList<Note>,
+        out: MutableMap<String, Note>,
         index: MutableMap<String, String>,
     ) {
         for (child in childDocuments.children(dir).values.toList()) {
@@ -468,8 +495,7 @@ class NoteRepository(private val context: Context) {
                     val existingRel = index[it.id]
                     if (existingRel == null || rel.count { c -> c == '/' } < existingRel.count { c -> c == '/' }) {
                         index[it.id] = rel
-                        out.removeAll { existing -> existing.id == it.id }
-                        out.add(it)
+                        out[it.id] = it
                     }
                 }
             } else if (depth < MAX_DEPTH) {
@@ -486,18 +512,19 @@ class NoteRepository(private val context: Context) {
         folder: String = "",
     ): Note = withContext(Dispatchers.IO) {
         withStorageLock(mutates = true) {
-            val note = Note.new(title, widthMm, heightMm, background, folder)
+            val note = Note.new(title, widthMm, heightMm, background, normalizeFolder(folder))
             val notes = notesDir()
             val segs = folderSegments(folder)
             val parent = navigate(notes, segs, create = true) ?: error("create folder failed")
             val name = uniqueChildName(parent, sanitize(title))
             val dir = createDirectory(parent, name) ?: error("create directory failed")
             val rel = (segs + name).joinToString("/")
-            noteCache[note.id] = note
-            setPathIndex(note.id, rel)
             writeJson(dir, "note.json", note)
-            writeBytes(dir, "page-0.bin", StrokeCodec.toBytes(emptyList()))
+            setPathIndex(note.id, rel)
             persistIndex(notes)
+            noteCache[note.id] = note
+            strokeCache[strokeKey(note.id, 0)] = emptyList()
+            publishNote(note.id, note)
             note
         }
     }
@@ -542,8 +569,7 @@ class NoteRepository(private val context: Context) {
      * instead of calling [loadStrokes] in a loop, which re-resolves the directory and re-reads
      * note.json once per page.
      *
-     * Pages that are missing or unreadable map to an empty list, and every requested index is
-     * present in the result.
+     * Absent page files map to empty strokes; read failures propagate and are never cached as blank.
      */
     suspend fun loadStrokesForPages(
         noteId: String,
@@ -555,17 +581,17 @@ class NoteRepository(private val context: Context) {
             val cached = HashMap<Int, List<Stroke>>(unique.size)
             val need = ArrayList<Int>()
             val files = HashMap<Int, DocumentFile?>()
-            val dir = if (unique.isEmpty()) null else resolveNoteDir(noteId)
             for (i in unique) {
                 val hit = strokeCache[strokeKey(noteId, i)]
                 if (hit != null) {
                     cached[i] = hit
                 } else {
                     need.add(i)
-                    files[i] = dir?.let { resolveFile(it, "page-$i.bin") }
                 }
             }
             if (need.isNotEmpty()) {
+                val dir = resolveNoteDir(noteId) ?: throw IOException("Note $noteId not found")
+                for (i in need) files[i] = resolveFile(dir, "page-$i.bin")
                 val loaded = java.util.concurrent.ConcurrentHashMap<Int, List<Stroke>>()
                 coroutineScope {
                     need.map { i ->
@@ -574,8 +600,7 @@ class NoteRepository(private val context: Context) {
                             loaded[i] = if (file == null) {
                                 emptyList()
                             } else {
-                                runCatching { StrokeCodec.fromBytes(readBytes(file)) }
-                                    .getOrElse { emptyList() }
+                                StrokeCodec.fromBytes(readBytes(file))
                             }
                         }
                     }.awaitAll()
@@ -604,6 +629,7 @@ class NoteRepository(private val context: Context) {
         note: Note,
         strokesByPage: List<List<Stroke>>,
         unloadedPages: Set<Int> = emptySet(),
+        requireExisting: Boolean = false,
     ) {
         val snapshot = strokesByPage.map { Collections.unmodifiableList(ArrayList(it)) }
         withContext(Dispatchers.IO) {
@@ -620,6 +646,9 @@ class NoteRepository(private val context: Context) {
                 val notes = notesDir()
                 val dir = resolveNoteDir(note.id) ?: run {
                     previous = null
+                    // An editor only ever saves notes that already exist on disk; creating a
+                    // directory here would bring back a note that was deleted meanwhile.
+                    if (requireExisting) throw IOException("Note ${note.id} no longer exists")
                     // Note not on disk yet (rare): create it in its folder.
                     val segs = folderSegments(note.folder)
                     val parent = navigate(notes, segs, create = true) ?: return@withContext
@@ -627,9 +656,16 @@ class NoteRepository(private val context: Context) {
                     setPathIndex(note.id, (segs + name).joinToString("/"))
                     createDirectory(parent, name) ?: return@withContext
                 }
-                val saved = note.withUpdatedAt()
-                noteCache[note.id] = saved
-                writeJson(dir, "note.json", saved)
+                // The current folder is whatever the note physically lives in, not what the
+                // caller was holding when the save was queued (a move may have happened since).
+                val currentFolder = pathIndex[note.id]?.substringBeforeLast('/', "") ?: note.folder
+                childDocuments.children(dir)["assets"]?.takeIf { it.isDirectory }
+                    ?.let { ensureAssetsMediaExclusion(it) }
+                // Keep edited pages, boxes and snips from the editor, but never let an old
+                // snapshot undo a move. A strictly increasing timestamp also versions previews.
+                val lastUpdated = noteCache[note.id]?.updatedAt ?: note.updatedAt
+                val saved = note.copy(folder = currentFolder,
+                    updatedAt = maxOf(System.currentTimeMillis(), lastUpdated + 1))
                 val previousPages = previous?.takeIf { it.directoryUri == dir.uri }?.pages
                 val pages = arrayOfNulls<PersistedPage>(snapshot.size)
                 snapshot.forEachIndexed { i, strokes ->
@@ -653,8 +689,11 @@ class NoteRepository(private val context: Context) {
                     pages[i] = PersistedPage(written.uri, strokes)
                     strokeCache[strokeKey(note.id, i)] = strokes
                 }
+                writeJson(dir, "note.json", saved)
                 persistIndex(notes)
+                noteCache[note.id] = saved
                 baselines[note.id] = PersistedNote(dir.uri, pages.toList())
+                publishNote(note.id, saved)
             }
         }
     }
@@ -662,12 +701,11 @@ class NoteRepository(private val context: Context) {
     suspend fun renameNote(noteId: String, newTitle: String) {
         withContext(Dispatchers.IO) {
             withStorageLock(mutates = true) {
-                val dir = resolveNoteDir(noteId) ?: return@withContext
-                val jsonFile = resolveFile(dir, "note.json") ?: return@withContext
-                val note = noteCache[noteId] ?: json.decodeFromString<Note>(readText(jsonFile))
+                val dir = resolveNoteDir(noteId) ?: throw IOException("Note $noteId not found")
+                val note = noteCache[noteId] ?: readNoteJson(dir)
                 val renamed = note.copy(title = newTitle).withUpdatedAt()
-                noteCache[noteId] = renamed
                 writeJson(dir, "note.json", renamed)
+                noteCache[noteId] = renamed
                 // Rename the directory to the new human-readable title (unique within its parent).
                 val parentPath = pathIndex[noteId]?.substringBeforeLast('/', "")
                 val notes = notesDir()
@@ -684,64 +722,151 @@ class NoteRepository(private val context: Context) {
                         persistIndex(notes)
                     }
                 }
+                publishNote(noteId, renamed)
             }
         }
     }
 
-    /** Moves a note into [folder] (empty string = root), moving its directory and updating meta. */
-    suspend fun setNoteFolder(noteId: String, folder: String) {
-        if (folder.isNotEmpty()) createFolder(folder)
-        withContext(Dispatchers.IO) {
-            withStorageLock(mutates = true) {
-                val notes = notesDir()
-                val dir = resolveNoteDir(noteId) ?: return@withContext
-                val jsonFile = resolveFile(dir, "note.json") ?: return@withContext
-                val note = noteCache[noteId] ?: json.decodeFromString<Note>(readText(jsonFile))
-                val updated = note.copy(folder = folder).withUpdatedAt()
-                noteCache[noteId] = updated
-                writeJson(dir, "note.json", updated)
-
-                val segs = folderSegments(folder)
-                val destParent = navigate(notes, segs, create = true) ?: return@withContext
-                val currentName = dir.name ?: sanitize(note.title)
-                if (destParent.uri != dir.parentFile?.uri) {
+    /** Reparents the entire directory before publishing the new folder. */
+    suspend fun setNoteFolder(noteId: String, folder: String): Note = withContext(Dispatchers.IO) {
+        withStorageLock(mutates = true) {
+            val notes = notesDir()
+            val source = resolveNoteDir(noteId) ?: throw IOException("Note $noteId not found")
+            val note = readNoteJson(source)
+            val sourcePath = pathIndex.getValue(noteId)
+            val sourceFolder = sourcePath.substringBeforeLast('/', "")
+            val targetFolder = normalizeFolder(folder)
+            if (targetFolder == sourceFolder && note.folder == targetFolder) return@withStorageLock note
+            val segments = folderSegments(targetFolder)
+            val sourceParent = navigate(notes, sourceFolder.split('/').filter { it.isNotEmpty() }, create = false)
+                ?: throw IOException("Source folder not found")
+            val targetParent = navigateFolder(notes, segments)
+            val existingFolders = readFolders(notes)
+            val folders = (existingFolders + listOf(sourceFolder, targetFolder).filter { it.isNotEmpty() })
+                .distinct().sorted()
+            // Empty folders remain available after the last note moves out.
+            if (folders != existingFolders) writeJson(notes, FOLDERS_FILE, folders)
+            val sourceName = sourcePath.substringAfterLast('/')
+            val targetName = if (sourceParent.uri == targetParent.uri) sourceName
+                else uniqueChildName(targetParent, sourceName)
+            val moved = sourceParent.uri != targetParent.uri
+            var landed: DocumentFile = source
+            val updated = note.copy(folder = targetFolder).withUpdatedAt()
+            // Once a physical move starts, complete metadata/index publication or rollback even
+            // if the UI that requested it is disposed.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                if (moved) {
+                    landed = moveNoteDirectory(source, sourceParent, targetParent, targetName)
                     persistedStrokes.remove(noteId)
-                    val unique = uniqueChildName(destParent, currentName)
                     invalidateDirectories()
-                    if (dir.renameTo(unique)) {
-                        val rel = (segs + unique).joinToString("/")
-                        setPathIndex(noteId, rel)
-                        persistIndex(notes)
-                    }
                 }
+                try {
+                    writeJson(landed, "note.json", updated)
+                } catch (e: Exception) {
+                    runCatching {
+                        invalidateDirectories()
+                        val restored = if (moved) moveNoteDirectory(landed, targetParent, sourceParent, sourceName)
+                            else landed
+                        invalidateDirectories()
+                        writeJson(restored, "note.json", note)
+                    }.onFailure { rollback -> e.addSuppressed(rollback) }
+                    invalidateDirectories()
+                    throw e
+                }
+                val actualName = landed.name ?: targetName
+                setPathIndex(noteId, (segments + actualName).joinToString("/"))
+                noteDirectories[noteId] = ResolvedDirectory(notes.uri, pathIndex.getValue(noteId), landed, null)
+                noteCache[noteId] = updated
+                persistIndex(notes)
+                publishNote(noteId, updated, folders)
+                updated
             }
         }
+    }
+
+    private fun moveNoteDirectory(
+        source: DocumentFile,
+        sourceParent: DocumentFile,
+        targetParent: DocumentFile,
+        targetName: String,
+    ): DocumentFile {
+        if (source.uri.scheme == "file" && targetParent.uri.scheme == "file") {
+            val from = File(requireNotNull(source.uri.path))
+            val to = File(requireNotNull(targetParent.uri.path), targetName)
+            if (to.exists() || !from.renameTo(to)) throw IOException("Cannot move ${from.path} to ${to.path}")
+            return DocumentFile.fromFile(to)
+        }
+        val originalName = source.name ?: throw IOException("Source note has no name")
+        var stagedName: String? = null
+        val resolver = context.contentResolver
+        try {
+            if (originalName != targetName) {
+                // moveDocument does not accept a display name. Stage a name that is free in both
+                // parents, then reparent it. Restore the source name if the provider rejects it.
+                var name = targetName
+                var suffix = 2
+                while (childDocuments.children(sourceParent).containsKey(name) ||
+                    childDocuments.children(targetParent).containsKey(name)) {
+                    name = "$targetName ($suffix)"
+                    suffix++
+                }
+                if (!source.renameTo(name)) throw IOException("Cannot stage note for moving")
+                stagedName = name
+            }
+            val moved = DocumentsContract.moveDocument(resolver, source.uri, sourceParent.uri, targetParent.uri)
+                ?: throw IOException("Storage provider rejected the note move")
+            // Some providers return a non-tree URI; retain the original tree grant.
+            val treeDocument = DocumentsContract.buildDocumentUriUsingTree(
+                targetParent.uri, DocumentsContract.getDocumentId(moved),
+            )
+            return requireNotNull(DocumentFile.fromTreeUri(context, treeDocument))
+        } catch (e: Exception) {
+            if (stagedName != null) runCatching { check(source.renameTo(originalName)) }
+                .onFailure { e.addSuppressed(it) }
+            invalidateDirectories()
+            throw e
+        }
+    }
+
+    /** User folders cannot be created inside a note or on top of an existing note directory. */
+    private fun navigateFolder(notes: DocumentFile, segments: List<String>): DocumentFile {
+        var dir = notes
+        for (segment in segments) {
+            dir = navigate(dir, listOf(segment), create = true)
+                ?: throw IOException("Cannot create folder $segment")
+            if (resolveFile(dir, "note.json") != null) throw IOException("Folder $segment is a note")
+        }
+        return dir
+    }
+
+    private fun normalizeFolder(folder: String): String = folderSegments(folder).joinToString("/")
+
+    private suspend fun readNoteJson(dir: DocumentFile): Note {
+        val file = resolveFile(dir, "note.json") ?: throw IOException("note.json missing in ${dir.uri}")
+        return json.decodeFromString<Note>(readText(file))
+    }
+
+    private suspend fun readFolders(notes: DocumentFile): List<String> {
+        val file = resolveFile(notes, FOLDERS_FILE) ?: return emptyList()
+        return json.decodeFromString<List<String>>(readText(file)).map(::normalizeFolder).distinct().sorted()
     }
 
     /** All folder paths recorded in the folder index (may include empty folders). */
     suspend fun listFolders(): List<String> = withContext(Dispatchers.IO) {
-        withStorageLock {
-            val notes = notesDir()
-            val file = resolveFile(notes, FOLDERS_FILE) ?: return@withStorageLock emptyList()
-            runCatching { json.decodeFromString<List<String>>(readText(file)) }.getOrDefault(emptyList())
-        }
+        withStorageLock { readFolders(notesDir()) }
     }
 
-    /** Creates the (possibly empty) folder at [path] on disk and records it in folders.json. */
     suspend fun createFolder(path: String) {
-        if (path.isBlank()) return
+        val normalized = normalizeFolder(path)
+        if (normalized.isBlank()) return
         withContext(Dispatchers.IO) {
             withStorageLock(mutates = true) {
                 val notes = notesDir()
-                navigate(notes, folderSegments(path), create = true)
-                val existing = runCatching {
-                    resolveFile(notes, FOLDERS_FILE)?.let {
-                        json.decodeFromString<List<String>>(readText(it))
-                    }
-                }.getOrNull().orEmpty().toMutableSet()
-                if (existing.add(path)) {
-                    writeJson(notes, FOLDERS_FILE, existing.sorted())
-                }
+                navigateFolder(notes, folderSegments(normalized))
+                val old = readFolders(notes)
+                val folders = (old + normalized).distinct().sorted()
+                if (old != folders) writeJson(notes, FOLDERS_FILE, folders)
+                _library.value?.let { _library.value = it.copy(folders = folders) }
             }
         }
     }
@@ -749,20 +874,55 @@ class NoteRepository(private val context: Context) {
     suspend fun deleteNote(noteId: String) {
         withContext(Dispatchers.IO) {
             withStorageLock(mutates = true) {
+                val dir = resolveNoteDir(noteId)
+                if (dir != null && !dir.delete()) throw IOException("Cannot delete note $noteId")
                 noteCache.remove(noteId)
                 persistedStrokes.remove(noteId)
-                val prefix = "$noteId:"
-                strokeCache.removeKeysIf { it.startsWith(prefix) }
-                val dir = resolveNoteDir(noteId)
+                strokeCache.removeKeysIf { it.startsWith("$noteId:") }
                 invalidateDirectories()
-                dir?.delete()
                 if (pathIndex.remove(noteId) != null) pathIndexDirty = true
-                runCatching { persistIndex(notesDir()) }
+                persistIndex(notesDir())
+                publishNote(noteId, null)
             }
         }
     }
 
     // ------------------------------------------------------------------ assets
+
+    /** Hide only note-owned images, never the user's selected storage root or source photos. */
+    private fun ensureAssetsMediaExclusion(assets: DocumentFile) {
+        try {
+            val children = childDocuments.children(assets)
+            val existing = children[".nomedia"]
+            if (existing != null) {
+                if (!existing.isFile) Log.w(TAG, "assets/.nomedia is not a file")
+                return
+            }
+            // RawDocumentFile may reuse this path rather than create a fresh document.
+            if (children.containsKey(".nomedia.bin")) {
+                Log.w(TAG, "assets/.nomedia.bin already exists; leaving it untouched")
+                return
+            }
+            val existingUris = children.values.map { it.uri }.toSet()
+            val marker = assets.createFile(FILE_MIME, ".nomedia")
+            if (marker != null && marker.uri in existingUris) {
+                Log.w(TAG, "Storage provider reused an existing document for .nomedia")
+                return
+            }
+            // Local DocumentFile and some SAF providers append a MIME-derived extension.
+            // Rename only the newly created marker, never an existing user document.
+            if (marker != null && marker.name != ".nomedia") marker.renameTo(".nomedia")
+            if (marker != null) childDocuments.created(assets, marker)
+            if (marker == null || marker.name != ".nomedia" || !marker.isFile) {
+                Log.w(TAG, "Storage provider could not create exact assets/.nomedia")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Media exclusion is best-effort; it must never prevent saving the note's images.
+            Log.w(TAG, "Could not exclude note assets from media scanning", e)
+        }
+    }
 
     suspend fun importAsset(noteId: String, stream: java.io.InputStream, mime: String): String =
         withContext(Dispatchers.IO) {
@@ -770,6 +930,7 @@ class NoteRepository(private val context: Context) {
                 val dir = resolveNoteDir(noteId) ?: error("note not found")
                 var assets = childDocuments.children(dir)["assets"]
                 if (assets == null || !assets.isDirectory) assets = createDirectory(dir, "assets")
+                assets?.let { ensureAssetsMediaExclusion(it) }
                 val name = "asset-${System.currentTimeMillis()}-${(Math.random() * 1e6).toInt()}"
                 val ext = mime.substringAfter('/', "").takeIf { it.length in 2..5 } ?: "bin"
                 val fileName = "$name.$ext"
@@ -777,7 +938,7 @@ class NoteRepository(private val context: Context) {
                 stream.use { input ->
                     openOutputStream(file).use { output -> input.copyTo(output) }
                 }
-                fileName
+                file.name ?: fileName
             }
         }
 
@@ -786,7 +947,11 @@ class NoteRepository(private val context: Context) {
             withStorageLock {
                 val dir = resolveNoteDir(noteId) ?: return@withStorageLock null
                 val assets = childDocuments.children(dir)["assets"] ?: return@withStorageLock null
-                val file = childDocuments.children(assets)[assetName] ?: return@withStorageLock null
+                val children = childDocuments.children(assets)
+                val extension = assetName.substringAfterLast('.', "")
+                // Older writes stored the requested name even when the provider appended an extension.
+                val file = children[assetName] ?: children["$assetName.$extension"]
+                    ?: return@withStorageLock null
                 runCatching { readBytes(file) }.getOrNull()
             }
         }
