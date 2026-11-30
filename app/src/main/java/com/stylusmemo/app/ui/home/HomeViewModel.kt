@@ -86,8 +86,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // Cache first, settings later: DataStore can take a second to emit, and the persisted
-            // snapshot already carries the root it belongs to.
-            runCatching { noteRepo.adoptCachedRoot() }
+            // snapshot carries (and adopts) the root it belongs to. Off the main thread, in one read.
             val cached = runCatching { noteRepo.loadCachedLibrary() }.getOrNull()
             if (cached != null) {
                 _loading.value = false
@@ -148,22 +147,45 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         previewJob = viewModelScope.launch {
             // Cancellation may not interrupt a provider read. Only one batch may own the loader.
             previewMutex.withLock {
-                for (note in pending) {
-                    val strokes = try {
-                        noteRepo.loadStrokes(note.id, 0)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not load preview for ${note.id}", e)
-                        continue
+                // Publish once per chunk instead of once per note: `thumbnails` is collected at the
+                // top of HomeScreen, so every emission recomposes the whole grid (and would reset
+                // every card's AndroidView, discarding bitmaps that are still being rasterised).
+                val batch = LinkedHashMap<String, List<Stroke>>()
+                // StateFlow is thread-safe and Compose collects it on the main thread, so the
+                // publish must not hop dispatchers: a cancelled job cannot switch context, which
+                // would silently drop previews that were already read.
+                fun flush() {
+                    if (batch.isEmpty()) return
+                    _thumbnails.value = _thumbnails.value + batch
+                    batch.clear()
+                }
+                var sinceFlush = 0
+                try {
+                    for (note in pending) {
+                        val strokes = try {
+                            noteRepo.loadStrokes(note.id, 0)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not load preview for ${note.id}", e)
+                            continue
+                        }
+                        ensureActive()
+                        val latest = noteRepo.library.value
+                        if (homeResumed && !navigating && !creating && _currentFolder.value == folder &&
+                            latest?.scanVersion == version && latest?.notes?.contains(note) == true
+                        ) {
+                            batch[note.id] = strokes
+                            // First cards appear almost immediately; later ones arrive in small chunks.
+                            if (++sinceFlush >= PREVIEW_BATCH_SIZE) {
+                                sinceFlush = 0
+                                flush()
+                            }
+                        }
                     }
-                    ensureActive()
-                    val latest = noteRepo.library.value
-                    if (homeResumed && !navigating && !creating && _currentFolder.value == folder &&
-                        latest?.scanVersion == version && latest?.notes?.contains(note) == true
-                    ) {
-                        _thumbnails.value = _thumbnails.value + (note.id to strokes)
-                    }
+                } finally {
+                    // Publish whatever was already loaded, even when this batch was cancelled.
+                    flush()
                 }
             }
         }
@@ -251,5 +273,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun consumeCreatedNoteId() { _createdNoteId.value = null }
     fun clearError(message: String) { _error.compareAndSet(message, null) }
 
-    private companion object { const val TAG = "HomeViewModel" }
+    private companion object {
+        const val TAG = "HomeViewModel"
+
+        /**
+         * Cards published per [thumbnails] emission. One emission per note would recompose the
+         * whole grid for every preview; one emission for 50 notes would delay the first card.
+         */
+        const val PREVIEW_BATCH_SIZE = 6
+    }
 }

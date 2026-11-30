@@ -1,0 +1,36 @@
+# Baseline profile for StylusMemo.
+#
+# Goal: the first launch already AOT-compiles the startup class graph (ART installs this profile
+# with `dex2oat --compiler-filter=speed-profile`), instead of verifying and JIT-compiling the
+# Compose/Navigation/Material3/Ink graph while drawing the first frame.
+#
+# H = hot, S = startup, P = post-startup. Wildcards are allowed on the class name.
+HSLcom/stylusmemo/app/MainActivity;-><init>()V
+HSLcom/stylusmemo/app/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSLcom/stylusmemo/app/StylusMemoApp;-><init>()V
+HSLcom/stylusmemo/app/StylusMemoApp;->onCreate()V
+HSLcom/stylusmemo/app/ui/home/HomeViewModel;-><init>(Landroid/app/Application;)V
+HSLcom/stylusmemo/app/ui/home/HomeViewModel;->recomputeFolder()V
+HSLcom/stylusmemo/app/ui/home/HomeViewModel;->restartThumbnails()V
+HSLcom/stylusmemo/app/data/NoteRepository;->getLibrary()Lkotlinx/coroutines/flow/StateFlow;
+HSLcom/stylusmemo/app/data/LibraryCache;->load(Ljava/io/File;)Lcom/stylusmemo/app/data/CachedLibrary;
+HSLcom/stylusmemo/app/ui/common/NoteThumbnailView;-><init>(Landroid/content/Context;)V
+HSLcom/stylusmemo/app/ui/common/NoteThumbnailView;->onDraw(Landroid/graphics/Canvas;)V
+HSLcom/stylusmemo/app/ui/common/NoteThumbnailView;->scheduleRender()V
+
+# Compose runtime / UI: the first composition walks these classes end to end.
+Landroidx/compose/runtime/**
+Landroidx/compose/ui/**
+Landroidx/compose/foundation/**
+Landroidx/compose/animation/**
+Landroidx/compose/material3/**
+Landroidx/compose/material/**
+# Navigation back stack + the NavHost graph built on the first frame.
+Landroidx/navigation/**
+Landroidx/lifecycle/**
+Landroidx/activity/**
+Landroidx/core/**
+# Coroutines/serialization run during startup (library snapshot decode, StateFlow collection).
+Lkotlinx/coroutines/**
+Lkotlinx/serialization/**
+Lkotlin/**

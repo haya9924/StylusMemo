@@ -86,38 +86,27 @@ class NoteRepository(private val context: Context) {
     /**
      * Renders the last persisted library immediately, before any directory scan.
      *
-     * The snapshot is published without taking the storage lock and without rebuilding the path
-     * index or note caches: the disk read is the app-private cache file only, nothing is listed,
-     * and the following [refreshLibrary] replaces everything with the real tree.
+     * Runs entirely on [Dispatchers.IO] and reads the app-private cache file exactly once: the
+     * grid must never wait on a main-thread file read or JSON decode. Nothing is listed, and the
+     * following [refreshLibrary] replaces everything with the real tree.
+     *
+     * The snapshot records the storage root it was taken from; adopting it here means a cold start
+     * needs no prior knowledge of the configured save location (otherwise a SAF root would discard
+     * its own cache on every launch and pay a full scan before the grid can appear).
      */
     suspend fun loadCachedLibrary(): LibrarySnapshot? = withContext(Dispatchers.IO) {
         _library.value?.let { return@withContext it }
         val cached = LibraryCache.load(cacheFile) ?: return@withContext null
-        // The in-memory root is not yet known at cold start, so the snapshot records its own root
-        // and the caller adopts it (see [adoptCachedRoot]) before any scan runs.
-        if (cached.rootUri != (rootUri ?: "")) return@withContext null
         if (System.currentTimeMillis() - cached.savedAt > CACHE_MAX_AGE_MS) {
             runCatching { cacheFile.delete() }
             return@withContext null
         }
-        publishCachedSnapshot(cached)
-    }
-
-    /**
-     * Adopts the root recorded in the persisted snapshot as the current root without dropping the
-     * snapshot. Returns the recorded root ("" = app-private) or null when no usable cache exists.
-     *
-     * A cold start does not know the configured save location until settings have loaded, so the
-     * cache itself carries it; otherwise a user-chosen SAF root would discard its own cache on
-     * every launch and pay a full scan before the grid can appear.
-     */
-    @Synchronized
-    fun adoptCachedRoot(): String? {
-        if (rootUri != null) return rootUri
-        val cached = LibraryCache.load(cacheFile) ?: return null
-        if (System.currentTimeMillis() - cached.savedAt > CACHE_MAX_AGE_MS) return null
-        rootUri = cached.rootUri.takeIf { it.isNotBlank() }
-        return cached.rootUri
+        synchronized(this@NoteRepository) {
+            // Adopt the recorded root only while it is still unknown (settings have not emitted).
+            if (rootUri == null) rootUri = cached.rootUri.takeIf { it.isNotBlank() }
+            if (cached.rootUri != (rootUri ?: "")) return@withContext null
+            publishCachedSnapshot(cached)
+        }
     }
 
     /**

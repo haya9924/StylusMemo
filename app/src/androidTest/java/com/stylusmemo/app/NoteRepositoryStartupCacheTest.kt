@@ -170,9 +170,8 @@ class NoteRepositoryStartupCacheTest {
         // The app-private root is recorded as "" in the snapshot.
         assertTrue(cacheFile().readText().contains("\"rootUri\":\"\""))
 
-        // A cold start does not know its root yet; the cache must still be usable.
+        // A cold start does not know its root yet; loading the cache must adopt and serve it.
         val cold = NoteRepository(context)
-        assertEquals("", cold.adoptCachedRoot())
         assertEquals(listOf("A"), cold.loadCachedLibrary()!!.notes.map { it.title })
         // Adopting the root must not make the next settings emission look like a root change.
         assertFalse("same root is not a change", cold.setRootUri(""))

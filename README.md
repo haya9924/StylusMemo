@@ -56,14 +56,34 @@ SNIPで切り抜いた画像はノートの `assets/` に保存します。保�
 - サムネイルの描画はバックグラウンドで行い、完了したものから表示します。そのため最初のフレームが全カードの描画を待つことはありません。
 - 保存先（SAF）を変更したときはキャッシュを破棄するので、別の保存先の一覧が混ざることはありません。
 - キャッシュが壊れている・古すぎる（14日以上）場合は無視して通常の走査に戻ります。
+- 設定・保存先の読み込みを待たずに一覧を出します（キャッシュ自身が保存先を記録しています）。
+- サムネイルは数枚ずつまとめて反映するので、1件ごとの再描画で一覧全体が作り直されることはありません。
+- 起動直後の読み込み表示は、一覧を出す前の一瞬だけのオーバーレイになりました。
+
+### リリースビルド (R8 + ベースラインプロファイル)
+
+`release` ビルドは R8 で難読化・縮小し、`app/src/main/baseline-prof.txt` を ART のベースライン
+プロファイルとして同梱します。初回起動時に `dex2oat --compiler-filter=speed-profile` で
+Compose / Navigation / Ink を含む起動経路が AOT コンパイルされるため、2回目以降の起動と
+画面表示が速くなります（エミュレーター計測で composition→初回フレームが 966ms → 448ms）。
+
+- 署名は CI シークレット (`STYLUSMEMO_KEYSTORE_BASE64` など) があればそれを使用し、
+  無い場合はデバッグキーストアで署名するので、`assembleRelease` の APK は常にインストール可能です。
+- APK サイズは 25.8MB → 8.1MB になります。
 
 ## ダウンロード
 
 ビルド済み APK は GitHub Releases から入手できます。
 
-- [最新のリリース](../../releases/latest) の Assets にある `StylusMemo-<version>-debug.apk`
-- Android 8.0 (API 26) 以上。提供 APK は debug 署名のため、ストア配布用の署名ではありません
+- [最新のリリース](../../releases/latest) の Assets にある `StylusMemo-<version>-release.apk`（推奨）または `-debug.apk`
+- Android 8.0 (API 26) 以上
 - 端末側で「提供元不明のアプリ」のインストール許可が必要です
+
+## CI
+
+`.github/workflows/build.yml` が push / PR で単体テストと APK ビルドを行い、成果物を
+Artifact として保存します。`v*` タグを push すると、ビルドした APK が GitHub Release に
+自動添付されます。
 
 ## 使用技術
 

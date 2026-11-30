@@ -19,6 +19,7 @@ androidxStartup = "1.2.0"
 documentfile = "1.1.0"
 junit = "4.13.2"
 room = "2.7.1"
+profileinstaller = "1.4.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -49,6 +50,7 @@ androidx-ink-geometry = { group = "androidx.ink", name = "ink-geometry", version
 androidx-ink-storage = { group = "androidx.ink", name = "ink-storage", version.ref = "ink" }
 androidx-startup-runtime = { group = "androidx.startup", name = "startup-runtime", version.ref = "androidxStartup" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
+androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

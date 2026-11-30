@@ -1,20 +1,33 @@
 # Add project specific ProGuard rules here.
-# Keep Ink serialization classes.
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature, *AnnotationDefault
 
 # ---- Plugin system (ServiceLoader) ----
-# The plugin SPI and every implemented plugin class must survive shrinking and
-# keep their no-arg constructors, otherwise PluginRegistry discovery breaks.
--keep class com.stylusmemo.app.plugin.** { *; }
--keepclassmembers class * implements com.stylusmemo.app.plugin.Plugin {
+# Discovery iterates META-INF/services with ServiceLoader and instantiates each plugin through its
+# no-arg constructor, so implementations must survive shrinking and keep their names/constructors.
+-keep interface com.stylusmemo.app.plugin.Plugin
+-keep class * implements com.stylusmemo.app.plugin.Plugin {
     public <init>();
 }
--keep class * implements com.stylusmemo.app.plugin.Plugin { *; }
-
-# Keep ServiceLoader registration files so plugins can be discovered by name.
+# ServiceLoader registration files are resources of the plugin modules; R8 must not strip them.
 -keepdirectories META-INF/services
--keepclassmembers !enum class **META-INF/services** { *; }
--keepnames class **META-INF/services/**
+-keep class com.stylusmemo.app.plugin.** { *; }
 
-# Serialized models referenced by plugins / note.json must not be renamed.
+# Serialized models referenced by plugins / note.json must not be renamed or removed: kotlinx
+# .serialization resolves them reflectively through generated serializers.
 -keep class com.stylusmemo.app.model.** { *; }
+-keepclassmembers class com.stylusmemo.app.model.** {
+    *** Companion;
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclasseswithmembers class com.stylusmemo.app.model.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# kotlinx.serialization: keep generated serializers and their synthetic constructors.
+-keepclassmembers @kotlinx.serialization.Serializable class ** {
+    *** Companion;
+    *** INSTANCE;
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if @kotlinx.serialization.Serializable class **
+-keep class <1>$$serializer { *; }
