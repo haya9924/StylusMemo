@@ -85,6 +85,20 @@ Compose / Navigation / Ink を含む起動経路が AOT コンパイルされる
 Artifact として保存します。`v*` タグを push すると、ビルドした APK が GitHub Release に
 自動添付されます。
 
+### CI の待ち方
+
+CI は 8〜9 分かかることがあります。1 回の長い `sleep` で待つと、ツールの中断（タイムアウトや
+新しいメッセージによるキャンセル）で処理ごと失われるため、短いポーリングで待ちます。
+
+```bash
+scripts/wait-ci.sh            # 最新の run を待つ（1回の呼び出しは最大 25 分、20 秒ごとに確認）
+scripts/wait-ci.sh <run-id>   # 特定の run を待つ
+WAIT_CI_MAX=600 scripts/wait-ci.sh
+```
+
+終了コード: `0` 成功 / `1` 失敗 / `2` タイムアウト / `3` run が見つからない。
+CI を待つ間に別の作業を進めるのが前提で、ブロック待ちはしません。
+
 ## 使用技術
 
 - Kotlin 2.2 / Jetpack Compose (Material 3)
