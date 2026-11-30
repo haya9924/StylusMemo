@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches the Compose LightColors.background (0xFFFAFAFA) so the pre-Compose window shows
+         the same surface the app draws on, instead of a plain white flash. -->
+    <color name="window_background">#FFFAFAFA</color>
+</resources>

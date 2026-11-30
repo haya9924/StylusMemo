@@ -168,24 +168,13 @@ fun HomeScreen(
             }
         },
     ) { padding ->
-        if (loading) {
-            Column(
-                Modifier.fillMaxSize().padding(padding),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                CircularProgressIndicator()
-                Text(
-                    "読み込み中…",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 16.dp),
-                )
-            }
-        } else {
+        // The grid is always composed: the first frame must not wait for a spinner state swap,
+        // and the indeterminate indicator would otherwise invalidate every frame while the cache
+        // is being read. It is drawn as an overlay only when there is nothing to show yet.
+        Box(Modifier.fillMaxSize().padding(padding)) {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 160.dp),
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -226,6 +215,20 @@ fun HomeScreen(
                         onRename = { viewModel.renameNote(note.id, it) },
                         onDelete = { viewModel.deleteNote(note.id) },
                         onMove = { viewModel.moveNote(note.id, it) },
+                    )
+                }
+            }
+            if (loading && visibleNotes.isEmpty() && folders.isEmpty()) {
+                Column(
+                    Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        "読み込み中…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 16.dp),
                     )
                 }
             }
