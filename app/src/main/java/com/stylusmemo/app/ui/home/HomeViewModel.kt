@@ -33,6 +33,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val visibleNotes: StateFlow<List<Note>> = _visibleNotes
     private val _loading = MutableStateFlow(true)
     val loading: StateFlow<Boolean> = _loading
+
+    /** True while a background scan is running; the grid stays visible and interactive. */
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing: StateFlow<Boolean> = _refreshing
     private val _folders = MutableStateFlow<List<String>>(emptyList())
     val folders: StateFlow<List<String>> = _folders
     private val _moveTargets = MutableStateFlow<List<String>>(emptyList())
@@ -54,6 +58,9 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private var navigating = false
     private var creating = false
 
+    /** True once a real directory scan has completed for the current root. */
+    private var scanned = false
+
     init {
         viewModelScope.launch {
             noteRepo.library.collect { snapshot ->
@@ -66,25 +73,57 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 notesById = next
                 storedFolders = snapshot?.folders.orEmpty()
                 recomputeFolder()
-                _loading.value = snapshot == null
+                // A cached snapshot renders the grid immediately; a scan only replaces it later.
+                // Keep the grid up while the authoritative scan runs, and only fall back to the
+                // loading state when there is neither a cache nor a finished scan.
+                _loading.value = snapshot == null && !scanned
+                if (snapshot != null) {
+                    _error.value = null
+                    _refreshing.value = false
+                }
                 restartThumbnails()
+            }
+        }
+        viewModelScope.launch {
+            // Cache first, settings later: DataStore can take a second to emit, and the persisted
+            // snapshot already carries the root it belongs to.
+            runCatching { noteRepo.adoptCachedRoot() }
+            val cached = runCatching { noteRepo.loadCachedLibrary() }.getOrNull()
+            if (cached != null) {
+                _loading.value = false
             }
         }
         viewModelScope.launch {
             settingsRepo.settings.collect { s ->
                 defaultPageSizeMm = s.defaultPageWidthMm to s.defaultPageHeightMm
                 defaultBackground = s.defaultBackground
-                if (noteRepo.setRootUri(s.saveLocationUri) || noteRepo.library.value == null) {
-                    try {
-                        noteRepo.refreshLibrary()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not read library", e)
-                        _loading.value = false
-                        _error.value = "メモ一覧を読み込めませんでした。保存先を確認してください"
-                    }
+                val rootChanged = noteRepo.setRootUri(s.saveLocationUri)
+                if (rootChanged) scanned = false
+                if (!rootChanged && scanned) return@collect
+                _loading.value = _loading.value && noteRepo.library.value == null
+                refreshInBackground()
+            }
+        }
+    }
+
+    /** Re-reads the library without taking the UI back to the loading state. */
+    private fun refreshInBackground() {
+        if (_refreshing.value) return
+        _refreshing.value = true
+        viewModelScope.launch {
+            try {
+                noteRepo.refreshLibrary()
+                scanned = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not read library", e)
+                if (noteRepo.library.value == null) {
+                    _loading.value = false
+                    _error.value = "メモ一覧を読み込めませんでした。保存先を確認してください"
                 }
+            } finally {
+                _refreshing.value = false
             }
         }
     }

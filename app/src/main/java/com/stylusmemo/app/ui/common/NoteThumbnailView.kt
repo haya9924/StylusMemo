@@ -12,6 +12,12 @@ import androidx.ink.strokes.Stroke
 import com.stylusmemo.app.model.BackgroundSpec
 import com.stylusmemo.app.model.BackgroundType
 import com.stylusmemo.app.model.Note
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Lightweight preview of a note page: white page, background template and committed strokes.
@@ -30,13 +36,41 @@ class NoteThumbnailView @JvmOverloads constructor(
     private val shadowPaint = Paint().apply { color = Color.argb(40, 0, 0, 0) }
     private var thumbnail: Bitmap? = null
 
+    /** Pixel width the thumbnail was generated for; a re-render happens when the view differs. */
+    private var renderedWidth = 0
+    private var renderGeneration = 0
+    private var renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Visible for tests: true once the off-thread bitmap has been published. */
+    internal val hasRenderedThumbnail: Boolean get() = thumbnail != null
+
     fun setNote(note: Note, strokes: List<Stroke>, pageIndex: Int) {
         if (this.note == note && this.strokes === strokes && this.pageIndex == pageIndex) return
         this.note = note
         this.strokes = strokes
         this.pageIndex = pageIndex
         thumbnail = null
+        renderedWidth = 0
+        renderGeneration++
         invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        scheduleRender()
+    }
+
+    override fun onDetachedFromWindow() {
+        renderGeneration++
+        // Cards are recycled while scrolling; drop any pending render with the view.
+        renderScope.cancel()
+        renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) scheduleRender()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -55,15 +89,49 @@ class NoteThumbnailView @JvmOverloads constructor(
         canvas.drawRect(left + 2f, top + 3f, left + w + 2f, top + h + 3f, shadowPaint)
         canvas.drawRect(left, top, left + w, top + h, paint.apply { color = Color.WHITE })
 
-        if (thumbnail == null) {
-            renderThumbnail(page.widthMm, page.heightMm, page.background, strokes, (w * 2f).toInt().coerceAtLeast(64))
-        }
+        if (thumbnail == null) scheduleRender()
         thumbnail?.let {
             canvas.drawBitmap(it, null, Rect(left.toInt(), top.toInt(), (left + w).toInt(), (top + h).toInt()), paint)
         }
     }
 
-    private fun renderThumbnail(wMm: Float, hMm: Float, bg: BackgroundSpec, strokes: List<Stroke>, maxDim: Int) {
+    /**
+     * Rasterising a page (grid lines, highlighters, hundreds of strokes) used to happen inside
+     * onDraw, so a freshly shown grid blocked the first frame for every visible card. Build the
+     * bitmap on a background thread and only draw it once it is ready.
+     */
+    private fun scheduleRender() {
+        val n = note ?: return
+        if (width <= 0 || height <= 0) return
+        val page = n.pages.getOrNull(pageIndex) ?: return
+        val pad = 4f * resources.displayMetrics.density
+        val availW = (width - pad * 2f).coerceAtLeast(1f)
+        val availH = (height - pad * 2f).coerceAtLeast(1f)
+        val scale = minOf(availW / page.widthMm, availH / page.heightMm)
+        val target = (page.widthMm * scale * 2f).toInt().coerceAtLeast(64)
+        if (thumbnail != null && renderedWidth == target) return
+        val generation = ++renderGeneration
+        val strokesSnapshot = strokes
+        val pageSnapshot = page
+        renderScope.launch {
+            val bmp = runCatching {
+                renderBitmap(pageSnapshot.widthMm, pageSnapshot.heightMm, pageSnapshot.background,
+                    strokesSnapshot, target)
+            }.getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (generation != renderGeneration) {
+                    bmp.recycle()
+                    return@withContext
+                }
+                thumbnail?.recycle()
+                thumbnail = bmp
+                renderedWidth = target
+                invalidate()
+            }
+        }
+    }
+
+    private fun renderBitmap(wMm: Float, hMm: Float, bg: BackgroundSpec, strokes: List<Stroke>, maxDim: Int): Bitmap {
         val scale = maxDim / maxOf(wMm, hMm)
         val w = (wMm * scale).toInt().coerceIn(32, 4096)
         val h = (hMm * scale).toInt().coerceIn(32, 4096)
@@ -72,7 +140,7 @@ class NoteThumbnailView @JvmOverloads constructor(
         c.drawColor(Color.WHITE)
         drawBackground(c, bg, wMm, hMm, w, h)
         drawStrokes(c, strokes, w / wMm)
-        thumbnail = bmp
+        return bmp
     }
 
     private fun drawStrokes(c: Canvas, strokes: List<Stroke>, scale: Float) {

@@ -9,10 +9,14 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.ink.strokes.Stroke
 import com.stylusmemo.app.model.Note
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -57,13 +61,110 @@ class NoteRepository(private val context: Context) {
     val library: StateFlow<LibrarySnapshot?> = _library
     private var scanVersion = 0L
 
+    /** Path of the persisted library snapshot; created lazily so the constructor touches no disk. */
+    private val cacheFile: File by lazy { LibraryCache.file(context) }
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var cacheWriteJob: Job? = null
+    private var pendingCacheWrite = false
+
+    /**
+     * Bumped whenever the persisted snapshot must be forgotten. An in-flight write captures the
+     * value and skips (or discards) its result when the generation moved on, so switching storage
+     * roots cannot be undone by a write that was already running.
+     */
+    private var cacheGeneration = 0L
+
+    private fun nextScanVersion(): Long = synchronized(this) { ++scanVersion }
+
+    private fun publishCachedSnapshot(cached: CachedLibrary): LibrarySnapshot =
+        LibrarySnapshot(
+            notes = cached.notes,
+            folders = cached.folders,
+            scanVersion = nextScanVersion(),
+        ).also { _library.value = it }
+
+    /**
+     * Renders the last persisted library immediately, before any directory scan.
+     *
+     * The snapshot is published without taking the storage lock and without rebuilding the path
+     * index or note caches: the disk read is the app-private cache file only, nothing is listed,
+     * and the following [refreshLibrary] replaces everything with the real tree.
+     */
+    suspend fun loadCachedLibrary(): LibrarySnapshot? = withContext(Dispatchers.IO) {
+        _library.value?.let { return@withContext it }
+        val cached = LibraryCache.load(cacheFile) ?: return@withContext null
+        // The in-memory root is not yet known at cold start, so the snapshot records its own root
+        // and the caller adopts it (see [adoptCachedRoot]) before any scan runs.
+        if (cached.rootUri != (rootUri ?: "")) return@withContext null
+        if (System.currentTimeMillis() - cached.savedAt > CACHE_MAX_AGE_MS) {
+            runCatching { cacheFile.delete() }
+            return@withContext null
+        }
+        publishCachedSnapshot(cached)
+    }
+
+    /**
+     * Adopts the root recorded in the persisted snapshot as the current root without dropping the
+     * snapshot. Returns the recorded root ("" = app-private) or null when no usable cache exists.
+     *
+     * A cold start does not know the configured save location until settings have loaded, so the
+     * cache itself carries it; otherwise a user-chosen SAF root would discard its own cache on
+     * every launch and pay a full scan before the grid can appear.
+     */
+    @Synchronized
+    fun adoptCachedRoot(): String? {
+        if (rootUri != null) return rootUri
+        val cached = LibraryCache.load(cacheFile) ?: return null
+        if (System.currentTimeMillis() - cached.savedAt > CACHE_MAX_AGE_MS) return null
+        rootUri = cached.rootUri.takeIf { it.isNotBlank() }
+        return cached.rootUri
+    }
+
+    /**
+     * Persists the currently published snapshot in the background. Safe to call from inside the
+     * storage lock: the value is snapshotted and written on [cacheScope], never inline, and rapid
+     * successive mutations coalesce into a single follow-up write.
+     */
+    @Synchronized
+    fun scheduleCachePersist() {
+        if (cacheWriteJob?.isActive == true) {
+            pendingCacheWrite = true
+            return
+        }
+        pendingCacheWrite = false
+        val generation = cacheGeneration
+        cacheWriteJob = cacheScope.launch {
+            do {
+                pendingCacheWrite = false
+                val snapshot = _library.value ?: break
+                val payload = CachedLibrary(
+                    notes = snapshot.notes,
+                    folders = snapshot.folders,
+                    savedAt = System.currentTimeMillis(),
+                    rootUri = rootUri ?: "",
+                )
+                // Re-check right before writing: the root may have changed while we were busy.
+                if (generation != cacheGeneration) break
+                LibraryCache.save(cacheFile, payload)
+                if (generation != cacheGeneration) {
+                    runCatching { cacheFile.delete() }
+                    break
+                }
+            } while (pendingCacheWrite)
+        }
+    }
+
     // Called under the storage lock, after the mutation succeeds.
     private fun publishNote(id: String, note: Note?, folders: List<String>? = null) {
         val current = _library.value ?: return
+        val nextFolders = folders ?: note?.folder?.takeIf { it.isNotEmpty() }?.let { folder ->
+            // A note written into a folder creates it on disk, so it must be listed (and cached).
+            (current.folders + folder).distinct().sorted()
+        } ?: current.folders
         _library.value = current.copy(
             notes = (current.notes.filterNot { it.id == id } + listOfNotNull(note))
                 .sortedByDescending { it.updatedAt },
-            folders = folders ?: current.folders,
+            folders = nextFolders,
         )
     }
     private val mutex = Mutex()
@@ -207,6 +308,9 @@ class NoteRepository(private val context: Context) {
         private const val FOLDERS_FILE = "folders.json"
         private const val MAX_DEPTH = 8
 
+        /** A persisted snapshot older than this is dropped so a stale list never hides a change. */
+        private const val CACHE_MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
+
         /**
          * Title used by the in-memory placeholder when note.json cannot be read.
          * Never persisted: saving it would overwrite a real note with a blank stub.
@@ -252,8 +356,18 @@ class NoteRepository(private val context: Context) {
         strokeCache.clear()
         clearPathIndex()
         invalidateDirectories()
+        dropPersistedCache()
         _library.value = null
         true
+    }
+
+    /** Removes the persisted snapshot so another root's list can never be shown. */
+    @Synchronized
+    private fun dropPersistedCache() {
+        cacheGeneration++
+        pendingCacheWrite = false
+        cacheWriteJob?.cancel()
+        runCatching { cacheFile.delete() }
     }
 
     fun currentRootLabel(): String = rootUri ?: "アプリ専用領域 (デフォルト)"
@@ -470,8 +584,9 @@ class NoteRepository(private val context: Context) {
             out.forEach { (id, note) -> noteCache[id] = note }
             strokeCache.clear()
             persistedStrokes.clear()
-            LibrarySnapshot(out.values.sortedByDescending { it.updatedAt }, folders, ++scanVersion)
+            LibrarySnapshot(out.values.sortedByDescending { it.updatedAt }, folders, nextScanVersion())
                 .also { _library.value = it }
+                .also { scheduleCachePersist() }
         }
     }
 
@@ -525,6 +640,7 @@ class NoteRepository(private val context: Context) {
             noteCache[note.id] = note
             strokeCache[strokeKey(note.id, 0)] = emptyList()
             publishNote(note.id, note)
+            scheduleCachePersist()
             note
         }
     }
@@ -694,6 +810,7 @@ class NoteRepository(private val context: Context) {
                 noteCache[note.id] = saved
                 baselines[note.id] = PersistedNote(dir.uri, pages.toList())
                 publishNote(note.id, saved)
+                scheduleCachePersist()
             }
         }
     }
@@ -723,6 +840,7 @@ class NoteRepository(private val context: Context) {
                     }
                 }
                 publishNote(noteId, renamed)
+                scheduleCachePersist()
             }
         }
     }
@@ -779,6 +897,7 @@ class NoteRepository(private val context: Context) {
                 noteCache[noteId] = updated
                 persistIndex(notes)
                 publishNote(noteId, updated, folders)
+                scheduleCachePersist()
                 updated
             }
         }
@@ -867,6 +986,7 @@ class NoteRepository(private val context: Context) {
                 val folders = (old + normalized).distinct().sorted()
                 if (old != folders) writeJson(notes, FOLDERS_FILE, folders)
                 _library.value?.let { _library.value = it.copy(folders = folders) }
+                scheduleCachePersist()
             }
         }
     }
@@ -883,6 +1003,7 @@ class NoteRepository(private val context: Context) {
                 if (pathIndex.remove(noteId) != null) pathIndexDirty = true
                 persistIndex(notesDir())
                 publishNote(noteId, null)
+                scheduleCachePersist()
             }
         }
     }

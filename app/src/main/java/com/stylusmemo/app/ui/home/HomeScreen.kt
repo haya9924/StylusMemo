@@ -182,19 +182,6 @@ fun HomeScreen(
                     modifier = Modifier.padding(top = 16.dp),
                 )
             }
-        } else if (visibleNotes.isEmpty() && folders.isEmpty()) {
-            Column(
-                Modifier.fillMaxSize().padding(padding),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Text("メモがありません", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "右下の＋ボタンから新しいメモを作成できます",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 160.dp),
@@ -203,6 +190,25 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (visibleNotes.isEmpty() && folders.isEmpty()) {
+                    item(key = "empty") {
+                        Column(Modifier.fillMaxWidth().padding(top = 48.dp)) {
+                            Text(
+                                "メモがありません",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                "右下の＋ボタンから新しいメモを作成できます",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
                 items(folders, key = { "f:$it" }) { folder ->
                     FolderCard(name = folder.substringAfterLast('/')) {
                         viewModel.setFolder(
