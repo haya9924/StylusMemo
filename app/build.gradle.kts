@@ -28,11 +28,17 @@ android {
                 keyPassword = System.getenv("STYLUSMEMO_KEY_PASSWORD")
                     ?: project.findProperty("stylusmemo.keyPassword") as String?
             } else {
-                // Debug keystore fallback (created by AGP on demand).
-                storeFile = file("${System.getProperty("user.home")}/.android/debug.keystore")
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+                // Debug keystore fallback. AGP only creates it for debug builds, so a clean
+                // machine (CI) would fail `assembleRelease`; the workflow generates it up front.
+                // If it is still missing, fall back to signing nothing rather than failing.
+                val debugStore = file(System.getenv("ANDROID_DEBUG_KEYSTORE")
+                    ?: "${System.getProperty("user.home")}/.android/debug.keystore")
+                if (debugStore.isFile) {
+                    storeFile = debugStore
+                    storePassword = "android"
+                    keyAlias = "androiddebugkey"
+                    keyPassword = "android"
+                }
             }
         }
     }
@@ -53,7 +59,7 @@ android {
             // through META-INF/services); proguard-rules.pro keeps the reflective entry points.
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile != null }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

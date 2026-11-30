@@ -39,6 +39,20 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # AGP creates the debug keystore only for debug builds, but the release signing config falls
+      # back to it so that every CI artifact is installable. Create it before building.
+      - name: Ensure debug keystore exists
+        run: |
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
       - name: Unit tests
         run: ./gradlew --console=plain :app:testDebugUnitTest test
 
@@ -60,13 +74,19 @@ jobs:
           fi
           ./gradlew --console=plain :app:assembleRelease
 
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/
+          release_apk=$(ls app/build/outputs/apk/release/app-release*.apk | head -1)
+          cp "$release_apk" "dist/${release_apk##*/}"
+          ls -l dist
+
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: stylusmemo-apks-${{ github.sha }}
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release.apk
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 90
 
@@ -93,11 +113,17 @@ jobs:
           name: stylusmemo-apks-${{ github.sha }}
           path: apks
 
+      - name: Pick the release APK name
+        id: apk
+        run: |
+          rel=$(ls apks/app-release*.apk | head -1)
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+
       - name: Upload assets to the release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            apks/app-release.apk
+            ${{ steps.apk.outputs.release }}
             apks/app-debug.apk
           fail_on_unmatched_files: true
           generate_release_notes: true
